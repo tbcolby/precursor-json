@@ -1,16 +1,29 @@
-# JSON Explorer — Build Notes
-
-## What This Is
-JSON parser and tree viewer for Precursor. Type or paste JSON, browse as indented tree.
-
-## Key Decisions
-- **Custom recursive descent parser**: No serde/serde_json (too heavy for no_std). Hand-rolled parser handles all JSON types.
-- **Numbers as strings**: JsonValue::Number stores the original string to avoid float parsing on RISC-V.
-- **Tree flattening**: Parsed tree flattened to Vec<TreeNode> for scrollable display. Each node tracks depth, key/index, expand state.
-- **Auto-expand 2 levels**: First 2 depth levels auto-expanded for immediate visibility.
-- **Sample documents**: 5 built-in JSON samples for quick testing without typing.
+# JSON Viewer: build notes
 
 ## Architecture
-- 5 states: Input, Tree, Detail, Error, Samples
-- parser.rs is self-contained, testable without Xous
-- Up to 2000 chars input (generous for a handheld)
+- `core/` (`json-viewer-core`, no Xous deps, host-tested):
+  - `parser`: strict RFC 8259 parser over chars. Depth limit `MAX_DEPTH` = 64,
+    exact number grammar (text kept, no floats), `\uXXXX` with surrogate pairing,
+    raw control chars and unknown escapes rejected, duplicate keys counted.
+  - `tree`: preorder arena with `subtree_end`; expand/collapse is a skip, nodes
+    never clone subtrees; the `Value` is looked up by child-index path.
+  - `pretty`: pretty printer returning lines.
+  - `model`: screen state machine (Input, Samples, Tree, Detail, Error) driven by
+    `precursor_appkit_core::keys::Key`; exposes what to draw.
+- `src/main.rs` routes GAM messages (template pattern, no pump: nothing ticks).
+  `src/app.rs` saves the last input (only if dirty), reloads on basis change, draws
+  with `appkit::screen::Screen`.
+- PDDB dict `json-viewer`, key `input`: `{"version":1,"input":"..."}`.
+
+## Rules worth remembering
+- Never raise `MAX_DEPTH` without re-running `cargo test --release`
+  (`parse_drop_and_clone_fit_the_xous_default_stack` uses a 128 KiB stack, the
+  Xous thread default). Debug builds use 4x.
+- Any parser change needs a case in `core/src/parser/tests.rs` (JSONTestSuite-style
+  accept/reject tables).
+
+## Test / gate
+```bash
+cd core && cargo test && cargo test --release
+cd ../xous-dev-toolkit && bin/integrate --xous-root <xous-core> --grade -v ../precursor-json
+```
