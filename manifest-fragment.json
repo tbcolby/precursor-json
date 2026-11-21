@@ -1,0 +1,14 @@
+{
+    "json-viewer": {
+        "context_name": "JSON Viewer",
+        "menu_name": {
+            "appmenu.json-viewer": {
+                "en": "JSON Viewer",
+                "en-tts": "JSON Viewer",
+                "fr": "JSON Viewer",
+                "ja": "JSON Viewer",
+                "zh": "JSON Viewer"
+            }
+        }
+    }
+}

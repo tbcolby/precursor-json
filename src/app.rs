@@ -1,240 +1,155 @@
-//! State machine for JSON Explorer.
-//!
-//! States:
-//!   Input     — paste/type JSON text
-//!   Tree      — navigate parsed JSON tree
-//!   Detail    — view a leaf value's full content
-//!   Error     — display parse error
-//!   Samples   — pre-loaded JSON samples
+//! Rendering and persistence for JSON Viewer. Parsing, the tree and the screen
+//! state machine are in `json-viewer-core` (host-tested); this file maps
+//! device state to those, saves the last input, and draws.
 
-extern crate alloc;
-use alloc::string::String;
-use alloc::vec::Vec;
-use alloc::format;
+use gam::GlyphStyle;
+use json_viewer_core::{Mode, Model, LoadError, Saved, Viewport, MAX_INPUT_CHARS};
+use precursor_appkit::keys::Key;
+use precursor_appkit::layout::rows_that_fit;
+use precursor_appkit::screen::{Screen, MARGIN};
+use precursor_appkit::store::Store;
 
-use crate::parser::{self, JsonValue};
+pub const DICT: &str = "json-viewer";
+const INPUT_KEY: &str = "input";
 
-const KEY_UP: char = '\u{F700}';
-const KEY_DOWN: char = '\u{F701}';
-const KEY_LEFT: char = '\u{F702}';
-const KEY_RIGHT: char = '\u{F703}';
-const KEY_ENTER: char = '\u{000D}';
-const KEY_BACKSPACE: char = '\u{0008}';
-const KEY_MENU: char = '\u{2234}';
+/// Average glyph width assumed when turning pixels into characters per line.
+/// Deliberately wide so a line of capitals still fits (lines are never clipped).
+const GLYPH_W: isize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AppState {
-    Input,
-    Tree,
-    Detail,
-    Error,
-    Samples,
+#[derive(PartialEq, Eq)]
+pub enum Action {
+    Stay,
+    Leave,
 }
 
-/// A flattened tree node for display.
-#[derive(Debug, Clone)]
-pub struct TreeNode {
-    pub depth: usize,
-    pub key: Option<String>,    // key name for object entries
-    pub index: Option<usize>,   // index for array entries
-    pub value: JsonValue,
-    pub expanded: bool,
-    pub has_children: bool,
+pub struct App {
+    screen: Screen,
+    store: Store,
+    model: Model,
+    /// Set when saved data couldn't be used; blocks saves so it isn't overwritten.
+    read_only: bool,
+    notice: String,
 }
 
-pub const SAMPLES: &[(&str, &str)] = &[
-    ("Simple Object", r#"{"name":"Precursor","cpu":"RV32IMAC","mhz":100}"#),
-    ("Nested", r#"{"user":{"id":1,"name":"Alice","roles":["admin","editor"]}}"#),
-    ("Array", r#"[1,2,3,"hello",true,null,{"key":"value"}]"#),
-    ("Config", r#"{"display":{"width":336,"height":536,"bpp":1},"keyboard":true}"#),
-    ("Empty", r#"{}"#),
-];
-
-pub struct JsonApp {
-    pub state: AppState,
-    pub needs_redraw: bool,
-
-    pub input: String,
-    pub tree: Vec<TreeNode>,
-    pub cursor: usize,
-    pub scroll: usize,
-    pub detail_text: String,
-    pub error_text: String,
-    pub sample_cursor: usize,
-}
-
-impl JsonApp {
-    pub fn new() -> Self {
-        Self {
-            state: AppState::Input,
-            needs_redraw: true,
-            input: String::new(),
-            tree: Vec::new(),
-            cursor: 0,
-            scroll: 0,
-            detail_text: String::new(),
-            error_text: String::new(),
-            sample_cursor: 0,
-        }
+impl App {
+    pub fn new(screen: Screen, store: Store) -> Self {
+        let mut app = Self { screen, store, model: Model::new(), read_only: false, notice: String::new() };
+        app.reload();
+        app
     }
 
-    fn parse_and_flatten(&mut self) {
-        match parser::parse(&self.input) {
-            Ok(value) => {
-                self.tree.clear();
-                self.flatten(&value, 0, None, None);
-                self.cursor = 0;
-                self.scroll = 0;
-                self.state = AppState::Tree;
+    pub fn screen(&self) -> &Screen { &self.screen }
+
+    /// (Re)load the saved input. Called at start and whenever the set of open
+    /// PDDB bases changes, so nothing from a just-locked basis stays on screen
+    /// (the parsed tree is dropped too).
+    pub fn reload(&mut self) {
+        self.model = Model::new();
+        self.read_only = false;
+        self.notice.clear();
+        match self.store.load::<Saved>(INPUT_KEY) {
+            Ok(Some(saved)) => {
+                if let Err(LoadError::NewerVersion(v)) = self.model.restore(saved) {
+                    log::warn!("saved input version {} is newer than this app", v);
+                    self.read_only = true;
+                    self.notice = "Saved data is from a newer version".into();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::error!("couldn't load saved input: {:?}", e);
+                self.read_only = true;
+                self.notice = "Couldn't read saved data".into();
+            }
+        }
+        self.draw();
+    }
+
+    fn save(&mut self) {
+        if !self.model.dirty() || self.read_only {
+            return;
+        }
+        match self.store.save(INPUT_KEY, &self.model.saved()) {
+            Ok(()) => {
+                self.model.mark_saved();
+                self.notice.clear();
             }
             Err(e) => {
-                self.error_text = e;
-                self.state = AppState::Error;
+                log::error!("save failed: {:?}", e);
+                self.notice = "Save failed".into();
             }
         }
     }
 
-    fn flatten(&mut self, value: &JsonValue, depth: usize, key: Option<String>, index: Option<usize>) {
-        let has_children = value.child_count() > 0;
-        self.tree.push(TreeNode {
-            depth,
-            key,
-            index,
-            value: value.clone(),
-            expanded: depth < 2, // auto-expand first 2 levels
-            has_children,
+    pub fn on_key(&mut self, key: Key) -> Action {
+        if self.model.on_key(key) == json_viewer_core::Out::Leave {
+            self.save();
+            return Action::Leave;
+        }
+        Action::Stay
+    }
+
+    pub fn on_foreground(&mut self) {
+        self.screen.refresh_size();
+        self.draw();
+    }
+
+    /// Save only if the input changed.
+    pub fn on_background(&mut self) { self.save(); }
+
+    pub fn draw(&mut self) {
+        let s = &self.screen;
+        s.clear();
+        let top = s.header(&self.model.title());
+        let bottom = s.footer(self.model.hint());
+
+        let small_h = s.line_height(GlyphStyle::Small);
+        let row_h = s.line_height(GlyphStyle::Regular) + 4;
+        let notice_h = if self.notice.is_empty() { 0 } else { small_h };
+        let content_bottom = bottom - notice_h;
+        let status_h = small_h;
+        let avail = content_bottom - top;
+        let cols = ((s.size().x - 2 * MARGIN) / GLYPH_W).max(8) as usize;
+        self.model.set_viewport(Viewport {
+            list_rows: rows_that_fit(avail - status_h, row_h),
+            text_rows: rows_that_fit(avail - small_h, small_h),
+            text_cols: cols,
         });
 
-        if depth < 2 {
-            match value {
-                JsonValue::Object(pairs) => {
-                    for (k, v) in pairs {
-                        self.flatten(v, depth + 1, Some(k.clone()), None);
-                    }
+        match self.model.mode() {
+            Mode::Input => {
+                let n = self.model.input_text().chars().count();
+                let mut y = top;
+                y += s.text(y, GlyphStyle::Small, &format!("JSON, {n} of {MAX_INPUT_CHARS} chars:"));
+                let rows = rows_that_fit(content_bottom - y, small_h);
+                for line in self.model.input_view(cols, rows) {
+                    s.text(y, GlyphStyle::Small, &line);
+                    y += small_h;
                 }
-                JsonValue::Array(items) => {
-                    for (i, v) in items.iter().enumerate() {
-                        self.flatten(v, depth + 1, None, Some(i));
-                    }
+            }
+            Mode::Samples | Mode::Tree => {
+                let items = self.model.list_items();
+                s.list(top, content_bottom - status_h, &items, self.model.list_state());
+                s.text(content_bottom - status_h, GlyphStyle::Small, &self.model.status());
+            }
+            Mode::Detail => {
+                let mut y = top;
+                for line in self.model.detail_page() {
+                    s.text(y, GlyphStyle::Small, line);
+                    y += small_h;
                 }
-                _ => {}
+                let label = self.model.detail_label();
+                if !label.is_empty() {
+                    s.text(content_bottom - small_h, GlyphStyle::Small, &label);
+                }
+            }
+            Mode::Error => {
+                s.para(top, content_bottom, GlyphStyle::Regular, &self.model.error_text());
             }
         }
-    }
-
-    pub fn handle_key(&mut self, key: char) -> bool {
-        self.needs_redraw = true;
-        match self.state {
-            AppState::Input => self.handle_input(key),
-            AppState::Tree => self.handle_tree(key),
-            AppState::Detail => self.handle_detail(key),
-            AppState::Error => self.handle_error(key),
-            AppState::Samples => self.handle_samples(key),
+        if !self.notice.is_empty() {
+            s.text(content_bottom, GlyphStyle::Small, &self.notice);
         }
-    }
-
-    fn handle_input(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU => return false,
-            KEY_BACKSPACE => { self.input.pop(); }
-            KEY_ENTER => {
-                if self.input.is_empty() {
-                    self.state = AppState::Samples;
-                } else {
-                    self.parse_and_flatten();
-                }
-            }
-            KEY_UP => {
-                self.state = AppState::Samples;
-            }
-            c if c >= ' ' && c <= '~' => {
-                if self.input.len() < 2000 {
-                    self.input.push(c);
-                }
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn handle_tree(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU | KEY_LEFT => {
-                self.state = AppState::Input;
-            }
-            KEY_UP => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                    if self.cursor < self.scroll {
-                        self.scroll = self.cursor;
-                    }
-                }
-            }
-            KEY_DOWN => {
-                if self.cursor < self.tree.len().saturating_sub(1) {
-                    self.cursor += 1;
-                }
-            }
-            KEY_ENTER | KEY_RIGHT => {
-                if self.cursor < self.tree.len() {
-                    let node = &self.tree[self.cursor];
-                    if node.has_children {
-                        // Toggle expand (simplified: just show detail for now)
-                        self.detail_text = format!("{}", node.value.summary());
-                        self.state = AppState::Detail;
-                    } else {
-                        // Show detail for leaf
-                        self.detail_text = node.value.summary();
-                        self.state = AppState::Detail;
-                    }
-                }
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn handle_detail(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU | KEY_LEFT | KEY_ENTER => {
-                self.state = AppState::Tree;
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn handle_error(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU | KEY_LEFT | KEY_ENTER => {
-                self.state = AppState::Input;
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn handle_samples(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU | KEY_LEFT => {
-                self.state = AppState::Input;
-            }
-            KEY_UP => {
-                if self.sample_cursor > 0 {
-                    self.sample_cursor -= 1;
-                }
-            }
-            KEY_DOWN => {
-                if self.sample_cursor < SAMPLES.len() - 1 {
-                    self.sample_cursor += 1;
-                }
-            }
-            KEY_ENTER => {
-                self.input = String::from(SAMPLES[self.sample_cursor].1);
-                self.parse_and_flatten();
-            }
-            _ => {}
-        }
-        true
+        s.flush();
     }
 }
