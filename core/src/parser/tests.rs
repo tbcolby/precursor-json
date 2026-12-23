@@ -161,3 +161,28 @@ fn never_panics_on_arbitrary_mutations() {
         }
     }
 }
+
+#[test]
+fn missing_ends_are_found() {
+    for (text, end) in [
+        ("[", Some("]")), ("{", Some("}")), ("[1", Some("]")), ("{\"a\":[1,{\"b\":2", Some("}]}")), ("\"x", Some("\"")), ("[\"x\\\"y", Some("\"]")),
+        ("[1,", None), ("{\"a\"", None), ("[1]", None), ("]", None), ("[}", None), ("[tru", None), ("[\"\\", None), ("", None),
+    ] {
+        assert_eq!(missing_end(text).as_deref(), end, "{text}");
+    }
+    assert_eq!(missing_end(&"[".repeat(5000)), None);
+    assert_eq!(missing_end(&"[".repeat(MAX_DEPTH)).map(|e| e.len()), Some(MAX_DEPTH));
+}
+
+#[test]
+fn numbers_floats_cannot_hold() {
+    // Checked with Python: repr(float("...")).
+    for n in ["0", "-0", "1", "0.1", "1.50", "15e-1", "9007199254740992", "1e22", "-2.5E3", "0.000001", "100"] {
+        assert_eq!(as_float(n), None, "{n}");
+    }
+    assert_eq!(as_float("9007199254740993").as_deref(), Some("9007199254740992"));
+    assert_eq!(as_float("0.1000000000000000055").as_deref(), Some("0.1"));
+    assert_eq!(as_float("1e400").as_deref(), Some("infinity"));
+    assert_eq!(as_float("1e-400").as_deref(), Some("0"));
+    assert_eq!(as_float("1e99999999999999999999").as_deref(), Some("infinity"));
+}

@@ -4,6 +4,10 @@
 
 use crate::parser::{escape, Value};
 
+/// Steps to the right at most. Without it a long list 60 levels down is mostly
+/// spaces, too many of them for the memory an app has.
+const MAX_INDENT: usize = 10;
+
 /// Pretty-print `v` as lines (no trailing newline characters).
 pub fn lines(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -12,7 +16,7 @@ pub fn lines(v: &Value) -> Vec<String> {
 }
 
 fn emit(v: &Value, indent: usize, prefix: String, comma: bool, out: &mut Vec<String>) {
-    let pad = " ".repeat(indent * 2);
+    let pad = " ".repeat(indent.min(MAX_INDENT) * 2);
     let tail = if comma { "," } else { "" };
     match v {
         Value::Array(a) if a.is_empty() => out.push(format!("{pad}{prefix}[]{tail}")),

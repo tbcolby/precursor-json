@@ -7,17 +7,19 @@
 
 use precursor_appkit_core::keys::Key;
 use precursor_appkit_core::layout::ListState;
-use precursor_appkit_core::text::{Pager, TextField};
+use precursor_appkit_core::text::{wrap, Pager, TextField};
 use serde::{Deserialize, Serialize};
 
-use crate::parser::{self, ParseError, Value};
+use crate::parser::{self, missing_end, ParseError, Value};
 use crate::pretty;
-use crate::tree::Tree;
+use crate::tree::{Row, Tree};
 
 /// Bump when the stored format changes.
 pub const STATE_VERSION: u32 = 1;
 /// Longest document the input field accepts, in characters.
 pub const MAX_INPUT_CHARS: usize = 4000;
+/// Longest text to look for.
+const MAX_FIND: usize = 40;
 
 pub const SAMPLES: &[(&str, &str)] = &[
     ("Simple object", r#"{"name":"Precursor","cpu":"RV32IMAC","mhz":100}"#),
@@ -26,6 +28,8 @@ pub const SAMPLES: &[(&str, &str)] = &[
     ("Config", r#"{"display":{"cols":42,"rows":16,"bpp":1},"keyboard":true}"#),
     ("Unicode escapes", r#"{"accent":"café","clef":"𝄞","tab":"a\tb"}"#),
     ("Duplicate keys", r#"{"a":1,"a":2,"b":{"c":1,"c":2}}"#),
+    ("Weather station", r#"{"station":"Lighthouse","at":[53.5,-2.25],"days":[{"day":"Mon","high":11.5,"rain":true},{"day":"Tue","high":13,"rain":false},{"day":"Wed","high":9.25,"rain":true}],"note":null}"#),
+    ("Numbers that don't fit", r#"{"id":12345678901234567890,"big":1e400,"small":0.1,"exact":9007199254740993}"#),
     ("Empty", "{}"),
 ];
 
@@ -46,6 +50,8 @@ pub enum Mode {
     Input,
     Samples,
     Tree,
+    /// Typing what to look for in the tree.
+    Find,
     Detail,
     Error,
 }
@@ -54,6 +60,19 @@ pub enum Mode {
 pub enum Out {
     Stay,
     Leave,
+}
+
+/// The text so far, judged on every key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Empty,
+    /// It is JSON: what kind.
+    Good(String),
+    /// Only these closing signs are missing.
+    Unfinished(String),
+    /// Fine up to here, but something else must come.
+    Going(String),
+    Wrong(String),
 }
 
 /// Sizes the shell measured from the canvas.
@@ -77,6 +96,9 @@ pub struct Model {
     samples: ListState,
     tree: Option<Tree>,
     tree_list: ListState,
+    find: TextField,
+    /// Nodes that match `find`, in document order.
+    found: Vec<usize>,
     detail_title: String,
     detail: Vec<String>,
     detail_node: Option<usize>,
@@ -98,6 +120,8 @@ impl Model {
             samples: ListState::default(),
             tree: None,
             tree_list: ListState::default(),
+            find: TextField::with_max(MAX_FIND),
+            found: Vec::new(),
             detail_title: String::new(),
             detail: Vec::new(),
             detail_node: None,
@@ -161,6 +185,7 @@ impl Model {
             Mode::Input => self.key_input(key),
             Mode::Samples => self.key_samples(key),
             Mode::Tree => self.key_tree(key),
+            Mode::Find => self.key_find(key),
             Mode::Detail => self.key_detail(key),
             Mode::Error => self.key_error(key),
         }
@@ -174,7 +199,13 @@ impl Model {
                 }
             }
             Key::Left => self.input.left(),
-            Key::Right => self.input.right(),
+            Key::Right if self.input.cursor() < self.input.len() => self.input.right(),
+            Key::Right => {
+                // At the end: put in the brackets that are missing.
+                for c in missing_end(self.input.as_str()).unwrap_or_default().chars() {
+                    self.dirty |= self.input.insert(c);
+                }
+            }
             Key::Up => self.input.home(),
             Key::Down => self.input.end(),
             Key::Backspace => {
@@ -208,6 +239,8 @@ impl Model {
     fn parse_input(&mut self) {
         match parser::parse(self.input.as_str()) {
             Ok(p) => {
+                self.find.clear();
+                self.found.clear();
                 self.tree = Some(Tree::new(p.value, p.duplicate_keys));
                 self.tree_list = ListState::default();
                 self.error = None;
@@ -293,6 +326,9 @@ impl Model {
                 }
             }
             Key::Enter => self.open_detail(sel),
+            Key::F(3) | Key::Char('/') => self.mode = Mode::Find,
+            Key::Char(c @ ('n' | 'N' | 'b' | 'B')) => self.next_found(sel, matches!(c, 'n' | 'N')),
+            Key::Char(' ') => self.tree_list.step(rows.max(2) as isize - 1, len, rows),
             Key::F(1) => {
                 self.tree.as_mut().expect("tree present").expand_all();
                 self.select_node(sel);
@@ -305,6 +341,50 @@ impl Model {
             _ => {}
         }
         Out::Stay
+    }
+
+    fn key_find(&mut self, key: Key) -> Out {
+        match key {
+            Key::Char(c) => {
+                self.find.insert(c);
+            }
+            Key::Left => self.find.left(),
+            Key::Right => self.find.right(),
+            Key::Backspace if !self.find.is_empty() => {
+                self.find.backspace();
+            }
+            Key::Enter if !self.found.is_empty() => {
+                self.go_to(self.found[0]);
+                self.mode = Mode::Tree;
+            }
+            k if k.is_back() => {
+                self.find.clear();
+                self.mode = Mode::Tree;
+            }
+            _ => {}
+        }
+        self.found = self.tree.as_ref().map_or(Vec::new(), |t| t.find(self.find.as_str()));
+        Out::Stay
+    }
+
+    /// Open what `id` is inside of, and choose it.
+    fn go_to(&mut self, id: usize) {
+        if let Some(t) = self.tree.as_mut() {
+            t.reveal(id);
+        }
+        self.select_node(id);
+    }
+
+    /// The next match after the chosen row, or the one before it; round the end.
+    fn next_found(&mut self, sel: usize, forward: bool) {
+        let to = if forward {
+            self.found.iter().find(|&&f| f > sel).or(self.found.first())
+        } else {
+            self.found.iter().rev().find(|&&f| f < sel).or(self.found.last())
+        };
+        if let Some(&id) = to {
+            self.go_to(id);
+        }
     }
 
     fn open_detail(&mut self, id: usize) {
@@ -337,6 +417,13 @@ impl Model {
             other => {
                 lines.push(other.type_name().to_string());
                 chunk(&other.summary(), cols, &mut lines);
+                if let Value::Number(n) = other {
+                    if let Some(f) = parser::as_float(n) {
+                        lines.push(String::new());
+                        lines.extend(wrap("Careful: JavaScript, and most programs that read it as a 64-bit float, would make this", cols));
+                        chunk(&f, cols, &mut lines);
+                    }
+                }
             }
         }
         self.detail = lines;
@@ -370,8 +457,15 @@ impl Model {
         match self.mode {
             Mode::Input => "JSON Viewer".into(),
             Mode::Samples => "Samples".into(),
+            Mode::Find => "Find".into(),
+            Mode::Tree if !self.found.is_empty() => {
+                let at = self.selected_node().and_then(|id| self.found.binary_search(&id).ok());
+                let of = format!("{} with \u{201c}{}\u{201d}", self.found.len(), self.find.as_str());
+                at.map_or(of.clone(), |i| format!("{} of {of}", i + 1))
+            }
             Mode::Tree => match &self.tree {
-                Some(t) => format!("{} nodes", t.len()),
+                Some(t) if t.len() == 1 => "1 value".into(),
+                Some(t) => format!("{} values", t.len()),
                 None => "JSON".into(),
             },
             Mode::Detail => self.detail_title.clone(),
@@ -381,24 +475,57 @@ impl Model {
 
     pub fn hint(&self) -> &'static str {
         match self.mode {
-            Mode::Input => "⏎ parse · F1 samples · F2 clear · F4 exit",
+            Mode::Input => "⏎ open it · F1 samples · F2 clear · F4 exit",
+            Mode::Find => "⏎ go there · Backspace on empty: back",
             Mode::Samples => "↑↓ move · ⏎ load · Backspace back",
-            Mode::Tree => "↑↓ move · ←→ fold · ⏎ view · F1 all · F2 none · F4 back",
+            Mode::Tree if !self.found.is_empty() => "N next · B before · F3 find · ⏎ view · F4 back",
+            Mode::Tree => "←→ fold · ⏎ view · F3 find · F1 all · F2 none",
             Mode::Detail => "↑↓ page · Backspace back",
             Mode::Error => "⏎ or Backspace: fix it",
         }
     }
 
-    /// Rows for the list screens (Samples, Tree).
-    pub fn list_items(&self) -> Vec<String> {
-        match self.mode {
-            Mode::Samples => SAMPLES.iter().map(|(n, _)| n.to_string()).collect(),
-            Mode::Tree => self
-                .tree
-                .as_ref()
-                .map(|t| t.visible().iter().map(|&id| t.row_label(id)).collect())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+    /// Rows for the samples screen.
+    pub fn list_items(&self) -> Vec<&'static str> { SAMPLES.iter().map(|(n, _)| *n).collect() }
+
+    /// Rows of the tree there are, on screen or not.
+    pub fn tree_len(&self) -> usize { self.tree.as_ref().map_or(0, |t| t.visible().len()) }
+
+    /// The rows on screen, and whether each is a match. Only these are made: a big
+    /// document has 2000.
+    pub fn tree_rows(&self) -> Vec<(Row, bool)> {
+        let Some(t) = &self.tree else { return Vec::new() };
+        let shown = self.tree_list.visible_range(t.visible().len(), self.viewport.list_rows);
+        t.visible()[shown].iter().map(|&id| (t.row(id), self.found.binary_search(&id).is_ok())).collect()
+    }
+
+    pub fn find_line(&self) -> String { self.find.display_with_cursor('|') }
+
+    /// How many match, and where the first few are.
+    pub fn found_paths(&self, n: usize) -> (usize, Vec<String>) {
+        let t = self.tree.as_ref();
+        (self.found.len(), t.map_or(Vec::new(), |t| self.found.iter().take(n).map(|&id| format!("{} = {}", t.path(id), t.row(id).summary)).collect()))
+    }
+
+    /// What the text is so far, for the line under it while typing.
+    pub fn verdict(&self) -> Verdict {
+        let text = self.input.as_str();
+        if text.trim().is_empty() {
+            return Verdict::Empty;
+        }
+        match parser::parse(text) {
+            Ok(p) => Verdict::Good(match &p.value {
+                Value::Array(a) if a.len() == 1 => "a list with 1 item".into(),
+                Value::Array(a) => format!("a list with {} items", a.len()),
+                Value::Object(o) if o.len() == 1 => "an object with 1 key".into(),
+                Value::Object(o) => format!("an object with {} keys", o.len()),
+                v => format!("a {}", if v.type_name() == "bool" { "true or false" } else { v.type_name() }),
+            }),
+            Err(e) => match missing_end(text) {
+                Some(end) => Verdict::Unfinished(end),
+                None if e.pos >= self.input.len() => Verdict::Going(e.msg),
+                None => Verdict::Wrong(format!("Line {}, column {}: {}", e.line, e.col, e.msg)),
+            },
         }
     }
 
@@ -416,7 +543,7 @@ impl Model {
             Mode::Tree => {
                 let (Some(t), Some(id)) = (self.tree.as_ref(), self.selected_node()) else { return String::new() };
                 if t.duplicate_keys() > 0 {
-                    format!("{}  ({} duplicate key{})", t.path(id), t.duplicate_keys(), if t.duplicate_keys() == 1 { "" } else { "s" })
+                    format!("{}  ({} duplicate key{}: most programs keep the last)", t.path(id), t.duplicate_keys(), if t.duplicate_keys() == 1 { "" } else { "s" })
                 } else {
                     t.path(id)
                 }

@@ -1,6 +1,6 @@
 [package]
 name = "json-viewer-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Pure logic for JSON Viewer: bounded RFC 8259 parser, collapsible tree, pretty printer, screen state. No Xous dependencies, unit-tested on the host"
 license = "Apache-2.0"

@@ -12,6 +12,6 @@ pub mod parser;
 pub mod pretty;
 pub mod tree;
 
-pub use model::{Mode, Model, Out, Saved, Viewport, LoadError, MAX_INPUT_CHARS, SAMPLES, STATE_VERSION};
+pub use model::{Mode, Model, Out, Saved, Viewport, LoadError, Verdict, MAX_INPUT_CHARS, SAMPLES, STATE_VERSION};
 pub use parser::{parse, Parsed, ParseError, Value, MAX_DEPTH};
-pub use tree::Tree;
+pub use tree::{Row, Tree};

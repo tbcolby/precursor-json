@@ -1,6 +1,6 @@
 [package]
 name = "json-viewer"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Tyler Colby"]
 edition = "2021"
 description = "JSON Viewer for Precursor: strict parser, collapsible tree, paged pretty view"

@@ -34,14 +34,14 @@ fn every_sample_parses() {
 fn type_parse_browse_and_view() {
     let mut m = parsed(r#"{"user":{"id":1,"roles":["admin","editor"]}}"#);
     assert_eq!(m.mode(), Mode::Tree);
-    assert_eq!(m.list_items().len(), 4);
+    assert_eq!(m.tree_len(), 4);
     // Move to "roles" (index 3), expand with Right, step into the children.
     for _ in 0..3 {
         m.on_key(Key::Down);
     }
     assert_eq!(m.status(), "$.user.roles");
     m.on_key(Key::Right);
-    assert_eq!(m.list_items().len(), 6);
+    assert_eq!(m.tree_len(), 6);
     m.on_key(Key::Right); // already open: go to first child
     assert_eq!(m.status(), "$.user.roles[0]");
     m.on_key(Key::Down);
@@ -57,7 +57,7 @@ fn type_parse_browse_and_view() {
     m.on_key(Key::Left);
     assert_eq!(m.status(), "$.user.roles");
     m.on_key(Key::Left);
-    assert_eq!(m.list_items().len(), 4);
+    assert_eq!(m.tree_len(), 4);
     m.on_key(Key::Left);
     assert_eq!(m.status(), "$.user");
 }
@@ -129,14 +129,14 @@ fn tree_scrolls_with_selection() {
 fn expand_all_and_collapse_all_keep_selection() {
     let mut m = parsed(r#"{"a":{"b":{"c":[1,2]}}}"#);
     m.on_key(Key::F(1));
-    assert_eq!(m.list_items().len(), 6);
+    assert_eq!(m.tree_len(), 6);
     for _ in 0..3 {
         m.on_key(Key::Down);
     }
     assert_eq!(m.status(), "$.a.b.c");
     m.on_key(Key::F(2));
     // Selection climbs to the nearest visible ancestor.
-    assert_eq!(m.list_items().len(), 2);
+    assert_eq!(m.tree_len(), 2);
     assert_eq!(m.status(), "$.a");
 }
 
@@ -315,5 +315,103 @@ fn wide_characters_wrap_sooner() {
     for _ in 0..20 {
         assert!(m.input_view(40, 1)[0].contains('|'));
         m.on_key(Key::Left);
+    }
+}
+
+#[test]
+fn typing_is_judged_as_it_goes() {
+    let mut m = Model::new();
+    let mut see = |c: &str| {
+        c.chars().for_each(|c| {
+            m.on_key(Key::Char(c));
+        });
+        m.verdict()
+    };
+    assert_eq!(see(""), Verdict::Empty);
+    assert_eq!(see("{"), Verdict::Unfinished("}".into()));
+    assert_eq!(see("\"a"), Verdict::Going("unterminated string".into()));
+    assert_eq!(see("\":[1"), Verdict::Unfinished("]}".into()));
+    assert!(matches!(see(",]"), Verdict::Wrong(w) if w.starts_with("Line 1, column 9")));
+    let mut m = Model::new();
+    for c in "[\"x".chars() {
+        m.on_key(Key::Char(c));
+    }
+    m.on_key(Key::Right);
+    assert_eq!(m.input_text(), "[\"x\"]");
+    assert_eq!(m.verdict(), Verdict::Good("a list with 1 item".into()));
+    m.on_key(Key::Right);
+    assert_eq!(m.input_text(), "[\"x\"]");
+}
+
+fn opened(text: &str) -> Model {
+    let mut m = Model::new();
+    m.input.set(text);
+    m.on_key(Key::Enter);
+    m
+}
+
+#[test]
+fn find_goes_to_matches_in_closed_branches() {
+    let mut m = opened(r#"{"a":{"b":{"c":"Deep Blue"}},"blue":1,"n":[10,20,{"x":"no"}]}"#);
+    m.on_key(Key::F(2));
+    assert_eq!(m.tree_len(), 4);
+    m.on_key(Key::F(3));
+    for c in "blue".chars() {
+        m.on_key(Key::Char(c));
+    }
+    assert_eq!(m.found_paths(5), (2, vec!["$.a.b.c = \"Deep Blue\"".into(), "$.blue = 1".into()]));
+    m.on_key(Key::Enter);
+    assert_eq!((m.mode(), m.status().as_str(), m.title().as_str()), (Mode::Tree, "$.a.b.c", "1 of 2 with \u{201c}blue\u{201d}"));
+    m.on_key(Key::Char('n'));
+    assert_eq!(m.status(), "$.blue");
+    m.on_key(Key::Char('n'));
+    assert_eq!(m.status(), "$.a.b.c");
+    m.on_key(Key::Char('b'));
+    assert_eq!(m.status(), "$.blue");
+    // A path finds what is there and below.
+    m.on_key(Key::F(3));
+    for _ in 0..4 {
+        m.on_key(Key::Backspace);
+    }
+    for c in "$.n[2]".chars() {
+        m.on_key(Key::Char(c));
+    }
+    assert_eq!(m.found_paths(9).0, 2);
+    // Nothing found: Enter stays, Backspace leaves with nothing marked.
+    for c in "zz".chars() {
+        m.on_key(Key::Char(c));
+    }
+    m.on_key(Key::Enter);
+    assert_eq!(m.mode(), Mode::Find);
+    m.on_key(Key::F(4));
+    assert_eq!((m.mode(), m.title().as_str()), (Mode::Tree, "10 values"));
+}
+
+#[test]
+fn numbers_that_lose_digits_say_so() {
+    let mut m = opened("12345678901234567890");
+    m.on_key(Key::Enter);
+    let text = m.detail_page().join(" ");
+    assert!(text.contains("Careful") && text.contains("12345678901234567000") || text.contains("12345678901234567168"), "{text}");
+    let mut m = opened("0.1");
+    m.on_key(Key::Enter);
+    assert!(!m.detail_page().join(" ").contains("Careful"));
+}
+
+/// The worst that fits in the input: one long list, and one at the bottom of 60 others.
+#[test]
+fn the_biggest_documents_stay_small() {
+    let list = format!("[{}1]", "1,".repeat((MAX_INPUT_CHARS - 4) / 2));
+    let deep = format!("{}{}1{}", "[".repeat(60), "1,".repeat((MAX_INPUT_CHARS - 122) / 2), "]".repeat(60));
+    for text in [list, deep] {
+        assert!(text.len() <= MAX_INPUT_CHARS);
+        let mut m = opened(&text);
+        assert_eq!(m.mode(), Mode::Tree);
+        m.on_key(Key::F(1));
+        assert!(m.tree_rows().len() <= m.viewport.list_rows);
+        m.on_key(Key::Up);
+        m.on_key(Key::Enter);
+        let chars: usize = m.detail.iter().map(|l| l.len() + 12).sum();
+        assert!(chars < 100_000, "{chars}");
     }
 }

@@ -372,5 +372,55 @@ pub fn parse(input: &str) -> Result<Parsed, ParseError> {
     Ok(Parsed { value, duplicate_keys: p.duplicate_keys })
 }
 
+/// The quote and brackets that would finish `text`, if that is all it needs:
+/// `}` for `{"a":1` and `"]` for `["x`.
+pub fn missing_end(text: &str) -> Option<String> {
+    let (mut open, mut quoted, mut escaped) = (Vec::new(), false, false);
+    for c in text.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '{' => open.push('}'),
+            '[' => open.push(']'),
+            '}' | ']' if open.pop() != Some(c) => return None,
+            _ => {}
+        }
+        if open.len() > MAX_DEPTH {
+            return None;
+        }
+    }
+    let end: String = quoted.then_some('"').into_iter().chain(open.into_iter().rev()).collect();
+    (!end.is_empty() && parse(&format!("{text}{end}")).is_ok()).then_some(end)
+}
+
+/// What a program that keeps numbers as 64-bit floating point (JavaScript, and
+/// many others) makes of `number`, when that is not the same number.
+pub fn as_float(number: &str) -> Option<String> {
+    let f: f64 = number.parse().ok()?;
+    if f.is_infinite() {
+        return Some("infinity".into());
+    }
+    let shown = format!("{f}");
+    (plain(&shown) != plain(number)).then(|| if shown.len() > 40 { format!("{f:e}") } else { shown })
+}
+
+/// A number as its digits without outer zeros and the power of ten behind them,
+/// so that `1.50`, `15e-1` and `1.5` are the same.
+fn plain(n: &str) -> (bool, String, i64) {
+    let (neg, n) = n.strip_prefix('-').map_or((false, n), |r| (true, r));
+    let (mant, exp) = n.split_once(['e', 'E']).unwrap_or((n, "0"));
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let mut digits = format!("{int}{frac}");
+    let mut power = exp.parse::<i64>().unwrap_or(0) - frac.len() as i64;
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+        power += 1;
+    }
+    let digits = digits.trim_start_matches('0').to_string();
+    if digits.is_empty() { (false, digits, 0) } else { (neg, digits, power) }
+}
+
 #[cfg(test)]
 mod tests;

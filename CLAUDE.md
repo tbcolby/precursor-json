@@ -6,9 +6,9 @@
     exact number grammar (text kept, no floats), `\uXXXX` with surrogate pairing,
     raw control chars and unknown escapes rejected, duplicate keys counted.
   - `tree`: preorder arena with `subtree_end`; expand/collapse is a skip, nodes
-    never clone subtrees; the `Value` is looked up by child-index path.
+    hold no text and never clone subtrees; only the rows on screen are made; the `Value` is looked up by child-index path.
   - `pretty`: pretty printer returning lines.
-  - `model`: screen state machine (Input, Samples, Tree, Detail, Error) driven by
+  - `model`: screen state machine (Input, Samples, Tree, Find, Detail, Error) driven by
     `precursor_appkit_core::keys::Key`; exposes what to draw.
 - `src/main.rs` routes GAM messages (template pattern, no pump: nothing ticks).
   `src/app.rs` saves the last input (only if dirty), reloads on basis change, draws

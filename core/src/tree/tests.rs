@@ -6,7 +6,14 @@ fn tree(s: &str) -> Tree {
     Tree::new(p.value, p.duplicate_keys)
 }
 
-fn rows(t: &Tree) -> Vec<String> { t.visible().iter().map(|&i| t.row_label(i)).collect() }
+fn text(t: &Tree, id: usize) -> String {
+    let r = t.row(id);
+    let fold = if !r.container { "  " } else if t.is_expanded(id) { "- " } else { "+ " };
+    let label = if r.label.is_empty() { String::new() } else { format!("{}: ", r.label) };
+    format!("{}{fold}{label}{}", " ".repeat(2 * r.depth), r.summary)
+}
+
+fn rows(t: &Tree) -> Vec<String> { t.visible().iter().map(|&i| text(t, i)).collect() }
 
 #[test]
 fn deep_nodes_are_reachable() {
@@ -16,12 +23,12 @@ fn deep_nodes_are_reachable() {
     // Initial: root and "user" open, "roles" folded.
     assert_eq!(
         rows(&t),
-        vec!["- {1 key}", "  - \"user\": {2 keys}", "      \"id\": 1", "    + \"roles\": [2 items]"]
+        vec!["- {1 key}", "  - user: {2 keys}", "      id: 1", "    + roles: [2 items]"]
     );
     let roles = t.visible()[3];
     t.expand(roles);
     assert_eq!(t.visible().len(), 6);
-    assert_eq!(t.row_label(5), format!("{}[1]: \"editor\"", " ".repeat(8)));
+    assert_eq!(text(&t, 5), format!("{}[1]: \"editor\"", " ".repeat(8)));
     assert_eq!(t.path(5), "$.user.roles[1]");
     assert_eq!(t.value_at(5), &Value::Str("editor".into()));
 }
@@ -75,17 +82,8 @@ fn scalar_root_and_empty_containers() {
 fn long_keys_are_shortened_in_rows_but_not_in_paths() {
     let key = "k".repeat(60);
     let t = tree(&format!("{{\"{key}\":1}}"));
-    assert!(t.row_label(1).contains("..."));
+    assert!(text(&t, 1).contains('…'));
     assert!(t.path(1).contains(&key));
-}
-
-#[test]
-fn indent_is_capped() {
-    let s = format!("{}1{}", "[".repeat(30), "]".repeat(30));
-    let mut t = tree(&s);
-    t.expand_all();
-    let last = t.row_label(t.len() - 1);
-    assert!(last.len() < 30, "indent not capped: {last:?}");
 }
 
 #[test]
