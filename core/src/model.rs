@@ -322,9 +322,10 @@ impl Model {
         let mut lines = Vec::new();
         match v {
             Value::Str(s) => {
-                lines.push(format!("string, {} chars", s.chars().count()));
+                let n = s.chars().count();
+                lines.push(format!("string, {n} char{}", if n == 1 { "" } else { "s" }));
                 for l in s.split('\n') {
-                    chunk(&l.replace('\r', "\u{240d}"), cols, &mut lines);
+                    chunk(&show_controls(l), cols, &mut lines);
                 }
             }
             Value::Array(_) | Value::Object(_) => {
@@ -381,10 +382,10 @@ impl Model {
     pub fn hint(&self) -> &'static str {
         match self.mode {
             Mode::Input => "⏎ parse · F1 samples · F2 clear · F4 exit",
-            Mode::Samples => "↑↓ move · ⏎ load · ⌫ back",
-            Mode::Tree => "↑↓ move · →← fold · ⏎ view · F1 all · F2 none · ⌫ back",
-            Mode::Detail => "↑↓ page · ⌫ back",
-            Mode::Error => "⏎ edit · ⌫ back",
+            Mode::Samples => "↑↓ move · ⏎ load · Backspace back",
+            Mode::Tree => "↑↓ move · ←→ fold · ⏎ view · F1 all · F2 none · F4 back",
+            Mode::Detail => "↑↓ page · Backspace back",
+            Mode::Error => "⏎ or Backspace: fix it",
         }
     }
 
@@ -432,9 +433,40 @@ impl Model {
 
     pub fn error_text(&self) -> String {
         match &self.error {
+            Some(e) if e.pos >= self.input.len() => format!("{e}\n(at the end, after {} chars)", self.input.len()),
             Some(e) => format!("{e}\n(char {} of {})", e.pos + 1, self.input.len()),
             None => String::new(),
         }
+    }
+
+    /// The text around the error, as two lines: the text and a `^` under the
+    /// character where the parser stopped. For a fixed-width font.
+    pub fn error_excerpt(&self, cols: usize) -> Vec<String> {
+        let Some(e) = &self.error else { return Vec::new() };
+        let chars: Vec<char> = self.input.as_str().chars().collect();
+        let pos = e.pos.min(chars.len());
+        let cols = cols.max(20);
+        // Up to 3/5 of the line for what came before, and room for "..." at both ends.
+        let (mut from, mut used) = (pos, 0);
+        while from > 0 && used + cell(chars[from - 1]) <= cols * 3 / 5 {
+            from -= 1;
+            used += cell(chars[from]);
+        }
+        let mut line = String::from(if from > 0 { "..." } else { "" });
+        let mut mark = String::new();
+        for i in from..=chars.len() {
+            if i == pos {
+                mark = " ".repeat(cells(&line));
+                mark.push('^');
+            }
+            let Some(&c) = chars.get(i) else { break };
+            if cells(&line) + cell(c) + 3 > cols {
+                line.push_str("...");
+                break;
+            }
+            line.push(if c.is_control() { ' ' } else { c });
+        }
+        vec![line, mark]
     }
 
     /// The input as hard-wrapped lines of `cols` chars with a `|` cursor,
@@ -443,23 +475,61 @@ impl Model {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let text = self.input.display_with_cursor('|');
-        let chars: Vec<char> = text.chars().collect();
-        let lines: Vec<String> = chars.chunks(cols).map(|c| c.iter().collect()).collect();
-        let cursor_line = self.input.cursor() / cols;
+        let mut lines = Vec::new();
+        chunk(&text, cols, &mut lines);
+        // The line the cursor mark landed on.
+        let (mut seen, mut cursor_line) = (0, 0);
+        for (i, l) in lines.iter().enumerate() {
+            seen += l.chars().count();
+            if self.input.cursor() < seen {
+                cursor_line = i;
+                break;
+            }
+        }
         let first = (cursor_line + 1).saturating_sub(rows);
         lines.into_iter().skip(first).take(rows).collect()
     }
 }
 
-/// Hard-wrap `line` at `cols` characters (keeps indentation, unlike word wrap).
-fn chunk(line: &str, cols: usize, out: &mut Vec<String>) {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
-        out.push(String::new());
-        return;
+/// Columns a character takes in the fixed-width font. The device draws what
+/// that font lacks (CJK, emoji, arrows) from a font with much wider glyphs.
+fn cell(c: char) -> usize {
+    if (c as u32) < 0x250 {
+        1
+    } else {
+        3
     }
-    for c in chars.chunks(cols.max(1)) {
-        out.push(c.iter().collect());
+}
+
+fn cells(s: &str) -> usize { s.chars().map(cell).sum() }
+
+/// Make control characters visible: they have no glyph of their own.
+fn show_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\t' => out.push_str("<tab>"),
+            '\r' => out.push_str("<CR>"),
+            c if c.is_control() => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Hard-wrap `line` at `cols` columns (keeps indentation, unlike word wrap).
+fn chunk(line: &str, cols: usize, out: &mut Vec<String>) {
+    let (mut cur, mut used) = (String::new(), 0);
+    for c in line.chars() {
+        if used + cell(c) > cols && used > 0 {
+            out.push(std::mem::take(&mut cur));
+            used = 0;
+        }
+        cur.push(c);
+        used += cell(c);
+    }
+    if !cur.is_empty() || line.is_empty() {
+        out.push(cur);
     }
 }
 

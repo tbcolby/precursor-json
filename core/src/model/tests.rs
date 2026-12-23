@@ -268,3 +268,52 @@ fn duplicate_key_warning_shows_in_status() {
     let m = parsed(r#"{"a":1,"a":2}"#);
     assert!(m.status().contains("1 duplicate key"));
 }
+
+#[test]
+fn error_excerpt_points_at_the_character() {
+    let m = parsed("[1, 2, ?]");
+    assert_eq!(m.error_excerpt(40), vec!["[1, 2, ?]", "       ^"]);
+    // Broken off at the end: no "char 10 of 9".
+    let m = parsed("{\"a\":[1,2");
+    assert_eq!(m.error_excerpt(40), vec!["{\"a\":[1,2", "         ^"]);
+    assert!(m.error_text().ends_with("(at the end, after 9 chars)"), "{}", m.error_text());
+    // Wherever the error is, and whatever is around it, the mark fits and is under it.
+    for pad in 0..90 {
+        for (fill, w) in [("0,", 1), ("\"\u{4e2d}\",", 3)] {
+            let m = parsed(&format!("[{}?{}]", fill.repeat(pad), ",1".repeat(pad)));
+            let v = m.error_excerpt(40);
+            let mark = v[1].chars().count() - 1;
+            let mut at = 0;
+            let hit = v[0].chars().find(|&c| {
+                let here = at == mark;
+                at += if (c as u32) < 0x250 { 1 } else { 3 };
+                here
+            });
+            assert_eq!(hit, Some('?'), "{pad} {w} {v:?}");
+            assert!(at <= 40);
+        }
+    }
+}
+
+#[test]
+fn control_characters_in_a_string_are_shown_by_name() {
+    let mut m = parsed(r#""a\tb\u0000c\r\nd""#);
+    m.on_key(Key::Enter);
+    assert_eq!(m.detail_page()[1..], ["a<tab>b<U+0000>c<CR>", "d"]);
+    assert_eq!(m.detail_page()[0], "string, 8 chars");
+}
+
+#[test]
+fn wide_characters_wrap_sooner() {
+    let mut m = parsed(&format!("\"{}\"", "\u{4e2d}".repeat(30)));
+    m.set_viewport(Viewport { list_rows: 10, text_rows: 20, text_cols: 40 });
+    m.on_key(Key::Enter);
+    assert!(m.detail_page()[1..].iter().all(|l| l.chars().count() * 3 <= 40));
+    assert_eq!(m.detail_page()[1..].concat().chars().count(), 30);
+    m.on_key(Key::Backspace);
+    m.on_key(Key::Backspace);
+    for _ in 0..20 {
+        assert!(m.input_view(40, 1)[0].contains('|'));
+        m.on_key(Key::Left);
+    }
+}

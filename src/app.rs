@@ -12,9 +12,8 @@ use precursor_appkit::store::Store;
 pub const DICT: &str = "json-viewer";
 const INPUT_KEY: &str = "input";
 
-/// Average glyph width assumed when turning pixels into characters per line.
-/// Deliberately wide so a line of capitals still fits (lines are never clipped).
-const GLYPH_W: isize = 8;
+/// Advance of one Monospace character in pixels.
+const MONO_W: isize = 8;
 
 #[derive(PartialEq, Eq)]
 pub enum Action {
@@ -104,15 +103,17 @@ impl App {
         let bottom = s.footer(self.model.hint());
 
         let small_h = s.line_height(GlyphStyle::Small);
+        let mono_h = s.line_height(GlyphStyle::Monospace);
         let row_h = s.line_height(GlyphStyle::Regular) + 4;
         let notice_h = if self.notice.is_empty() { 0 } else { small_h };
         let content_bottom = bottom - notice_h;
         let status_h = small_h;
         let avail = content_bottom - top;
-        let cols = ((s.size().x - 2 * MARGIN) / GLYPH_W).max(8) as usize;
+        // One pixel less than the box: the typesetter wraps a line that fills it exactly.
+        let cols = ((s.size().x - 2 * MARGIN - 1) / MONO_W).max(9) as usize;
         self.model.set_viewport(Viewport {
             list_rows: rows_that_fit(avail - status_h, row_h),
-            text_rows: rows_that_fit(avail - small_h, small_h),
+            text_rows: rows_that_fit(avail - small_h, mono_h),
             text_cols: cols,
         });
 
@@ -121,10 +122,13 @@ impl App {
                 let n = self.model.input_text().chars().count();
                 let mut y = top;
                 y += s.text(y, GlyphStyle::Small, &format!("JSON, {n} of {MAX_INPUT_CHARS} chars:"));
-                let rows = rows_that_fit(content_bottom - y, small_h);
+                let rows = rows_that_fit(content_bottom - y, mono_h);
                 for line in self.model.input_view(cols, rows) {
-                    s.text(y, GlyphStyle::Small, &line);
-                    y += small_h;
+                    s.text(y, GlyphStyle::Monospace, &line);
+                    y += mono_h;
+                }
+                if n == 0 {
+                    s.para(y + 8, content_bottom, GlyphStyle::Regular, "Type some JSON, or press Enter to pick a sample.");
                 }
             }
             Mode::Samples | Mode::Tree => {
@@ -135,8 +139,8 @@ impl App {
             Mode::Detail => {
                 let mut y = top;
                 for line in self.model.detail_page() {
-                    s.text(y, GlyphStyle::Small, line);
-                    y += small_h;
+                    s.text(y, GlyphStyle::Monospace, line);
+                    y += mono_h;
                 }
                 let label = self.model.detail_label();
                 if !label.is_empty() {
@@ -144,7 +148,11 @@ impl App {
                 }
             }
             Mode::Error => {
-                s.para(top, content_bottom, GlyphStyle::Regular, &self.model.error_text());
+                let mut y = s.para(top, content_bottom, GlyphStyle::Regular, &self.model.error_text()) + 8;
+                for line in self.model.error_excerpt(cols) {
+                    s.text(y, GlyphStyle::Monospace, &line);
+                    y += mono_h - 4;
+                }
             }
         }
         if !self.notice.is_empty() {

@@ -9,7 +9,7 @@ A JSON viewer for the [Precursor](https://precursor.dev): type or load a documen
 - **Numbers stay text.** They are shown exactly as written; no floating point, nothing is rounded.
 - **Collapsible tree.** Any depth is reachable. The first two levels start open; the selected row's path (`$.user.roles[1]`) is shown below the list. Documents with repeated keys in one object are accepted, and the count is shown.
 - **Full value and pretty view.** Enter on a row shows a string, number or literal in full (long strings wrap), or a container pretty-printed with two-space indentation, paged with Up/Down.
-- **Error position.** A parse error shows line, column and character index, and puts the text cursor there so you can fix it.
+- **Error position.** A parse error shows line, column and character index, shows the text around it with a `^` under the spot, and puts the text cursor there so you can fix it.
 - **Samples.** Seven built-in documents (nesting, Unicode escapes, duplicate keys).
 - The last input is kept between runs.
 
@@ -47,7 +47,7 @@ PDDB dictionary `json-viewer`, key `input`: `{"version":1,"input":"<text>"}`. It
 - Typing is the only way in (4000 characters max). There is no paste, no file or PDDB import and no export.
 - No JSON Pointer/path queries, no editing of the tree, no schema validation.
 - Strings containing a lone `\uD800`-style surrogate are rejected, because they can't be represented as text.
-- Lines are wrapped at a conservative character width, so text can look narrower than the screen.
+- Control characters inside a string are shown by name in the full view (`<tab>`, `<CR>`, `<U+0000>`); a line feed starts a new line.
 - Renode capture not yet run. `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint and the host tests in `core/`.
 
 ## Build and test
